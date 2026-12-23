@@ -3,8 +3,10 @@
 import React, { createContext, useContext, useEffect, useState } from "react";
 import {
   User as FirebaseUser,
+  getRedirectResult,
   onIdTokenChanged,
   signInWithPopup,
+  signInWithRedirect,
   signOut as firebaseSignOut,
 } from "firebase/auth";
 import { auth, googleProvider } from "@/lib/firebase";
@@ -44,6 +46,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (err?.code === "auth/popup-blocked") {
       return "บราวเซอร์บล็อกป๊อปอัป กรุณาอนุญาตป๊อปอัปสำหรับหน้านี้แล้วลองใหม่อีกครั้ง";
     }
+    if (err?.code === "auth/redirect-cancelled-by-user") {
+      return "การเข้าสู่ระบบด้วย Google ถูกยกเลิกก่อนทำรายการเสร็จ";
+    }
     if (err?.code === "auth/unauthorized-domain") {
       return "โดเมนนี้ยังไม่ได้รับอนุญาตใน Firebase Authentication (ไปที่ Firebase Console -> Authentication -> Settings -> Authorized domains)";
     }
@@ -65,12 +70,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   useEffect(() => {
+    let active = true;
+
+    // Handle redirect sign-in result when returning from signInWithRedirect fallback
+    getRedirectResult(auth).catch((err) => {
+      if (!active) return;
+      console.error("Redirect login error:", err);
+      setError(getFriendlyErrorMessage(err));
+      setLoading(false);
+    });
+
     // Listen to Firebase client auth & token change events (auto-refreshes every hour in background)
     const unsubscribe = onIdTokenChanged(auth, async (fbUser) => {
+      if (!active) return;
       setLoading(true);
       if (fbUser) {
         try {
           const idToken = await fbUser.getIdToken();
+          if (!active) return;
           setToken(idToken);
           setFirebaseUser(fbUser);
 
@@ -78,8 +95,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setUser((currentUser) => {
             if (!currentUser) {
               fetchCurrentUser(idToken)
-                .then((profile) => setUser(profile))
+                .then((profile) => {
+                  if (active) setUser(profile);
+                })
                 .catch((err) => {
+                  if (!active) return;
                   console.error("Auth verification with Go backend failed:", err);
                   setError(getFriendlyErrorMessage(err));
                   firebaseSignOut(auth).catch(() => {});
@@ -99,15 +119,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setToken(null);
         setFirebaseUser(null);
       }
-      setLoading(false);
+      if (active) setLoading(false);
     });
 
-    return () => unsubscribe();
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
   const loginWithGoogle = async () => {
     setLoading(true);
     setError(null);
+    let isRedirecting = false;
     try {
       const result = await signInWithPopup(auth, googleProvider);
       const idToken = await result.user.getIdToken();
@@ -118,6 +142,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const profile = await fetchCurrentUser(idToken);
       setUser(profile);
     } catch (err: any) {
+      if (
+        err?.code === "auth/popup-blocked" ||
+        err?.code === "auth/operation-not-supported-in-this-environment"
+      ) {
+        try {
+          isRedirecting = true;
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirectErr: any) {
+          isRedirecting = false;
+          console.error("Redirect login error:", redirectErr);
+          setError(getFriendlyErrorMessage(redirectErr));
+          await firebaseSignOut(auth).catch(() => {});
+          setUser(null);
+          setToken(null);
+          setFirebaseUser(null);
+          throw redirectErr;
+        }
+      }
+
       console.error("Login error:", err);
       setError(getFriendlyErrorMessage(err));
       await firebaseSignOut(auth).catch(() => {});
@@ -126,7 +170,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setFirebaseUser(null);
       throw err;
     } finally {
-      setLoading(false);
+      if (!isRedirecting) {
+        setLoading(false);
+      }
     }
   };
 
